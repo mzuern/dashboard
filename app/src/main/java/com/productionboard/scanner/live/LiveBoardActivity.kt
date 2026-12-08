@@ -65,6 +65,7 @@ class LiveBoardActivity : ComponentActivity() {
     private var recentView: TextView? = null
     private val recent = ArrayDeque<String>()
     private var captureFile: java.io.File? = null
+    private var permissionForPhoto = false
     private var candidate: String? = null
     private var customer = customers.first()
     private var queue = "Left"
@@ -86,7 +87,10 @@ class LiveBoardActivity : ComponentActivity() {
         else { file?.delete(); status?.text = "Photo canceled. Start camera to resume scanning." }
     }
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        if (it && page == "Scan") startCamera() else status?.text = "Camera permission denied or scanner closed."
+        val forPhoto=permissionForPhoto
+        permissionForPhoto=false
+        if (it && page == "Scan") { if(forPhoto) captureBoardPhoto() else startCamera() }
+        else status?.text = "Camera permission denied or scanner closed."
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -148,7 +152,7 @@ class LiveBoardActivity : ComponentActivity() {
                             val number = result.text.trim().replace(Regex("[ \\t]+"), "")
                             candidate = number.takeIf(::validJobNumber)
                             candidateView?.text = if (candidate != null) "OCR: $candidate · ${result.confidence.toInt()}% confidence" else "OCR: no valid five-digit number · ${result.confidence.toInt()}%"
-                            if (candidate != null && jobs.any { it.number == candidate }) {
+                            if (candidate != null && result.confidence >= 65f && jobs.any { it.number == candidate }) {
                                 consensus.reset()
                                 status?.text = "$candidate already on board · show next magnet"
                             } else {
@@ -186,11 +190,11 @@ class LiveBoardActivity : ComponentActivity() {
                 return try { ocr.recognize(cleaned, "0123456789") } finally { cleaned.recycle() }
             }
             val first = variant(false)
-            if (validJobNumber(first.text.trim().replace(Regex("\\s+"), "")) && first.confidence >= 65f) first
+            if (validJobNumber(first.text.trim().replace(Regex("[ \\t]+"), "")) && first.confidence >= 65f) first
             else {
                 val second = variant(true)
-                val a = validJobNumber(first.text.trim().replace(Regex("\\s+"), ""))
-                val b = validJobNumber(second.text.trim().replace(Regex("\\s+"), ""))
+                val a = validJobNumber(first.text.trim().replace(Regex("[ \\t]+"), ""))
+                val b = validJobNumber(second.text.trim().replace(Regex("[ \\t]+"), ""))
                 if ((b && !a) || (a == b && second.confidence > first.confidence)) second else first
             }
         } finally {
@@ -202,7 +206,7 @@ class LiveBoardActivity : ComponentActivity() {
     private fun startCamera() {
         if (page != "Scan" || photoBusy) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            permission.launch(Manifest.permission.CAMERA); return
+            permissionForPhoto=false; permission.launch(Manifest.permission.CAMERA); return
         }
         running = true; epoch++; cameraGeneration++; consensus.reset(); candidate = null
         status?.text = "Starting camera and offline OCR..."
@@ -311,7 +315,10 @@ class LiveBoardActivity : ComponentActivity() {
         captureFile?.let { outState.putString("pendingPhoto",it.absolutePath) }
     }
     private fun captureBoardPhoto() {
-        if(photoBusy) return
+        if(photoBusy || captureFile!=null) return
+        if(ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            permissionForPhoto=true; permission.launch(Manifest.permission.CAMERA); return
+        }
         stopCamera()
         try {
             val (file,uri)=com.productionboard.scanner.photo.PhotoStorage.createCameraOutputFile(this)
@@ -367,7 +374,7 @@ class LiveBoardActivity : ComponentActivity() {
             },LinearLayout.LayoutParams(-1,dp(95)))
             val number=EditText(this).apply {
                 hint="Confirm five-digit job number";inputType=android.text.InputType.TYPE_CLASS_NUMBER
-                setText(item.number.text.trim().replace(Regex("\\s+"),"").takeIf(::validJobNumber) ?: "")
+                setText(item.number.text.trim().replace(Regex("[ \\t]+"),"").takeIf(::validJobNumber) ?: "")
             }
             fields.addView(label("Raw OCR: ${item.number.text} (${item.number.confidence.toInt()}%) · customer: ${item.customer.text}",13f))
             fields.addView(number)
