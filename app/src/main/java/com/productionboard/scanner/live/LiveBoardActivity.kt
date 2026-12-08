@@ -39,7 +39,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import java.time.LocalDate
 
-private val customers = listOf("LG&E", "Mortensen", "AEP", "ITC", "ONCOR", "ATC")
+private val customers = listOf("LG&E", "Mortensen", "AEP", "ITC", "ONCOR", "ATC", "DUKE", "B+V", "Other / unknown")
 private val stages = listOf("Unknown", "H/W", "DC", "AC", "COMMS", "TS", "FAT", "AT", "Complete")
 
 @Serializable
@@ -66,6 +66,12 @@ class LiveBoardActivity : ComponentActivity() {
     private var epoch = 0
     private var cameraGeneration = 0
     private var storageOk = true
+    private var wholeBoard = false
+    private var boardCandidates = emptyList<BoardCandidate>()
+    private var photoBusy = false
+    private val photoPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if(uri != null) scanPhoto(uri)
+    }
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (it && page == "Scan") startCamera() else status?.text = "Camera permission denied or scanner closed."
     }
@@ -107,6 +113,17 @@ class LiveBoardActivity : ComponentActivity() {
                         val frame = view.bitmap
                         if (frame == null) { delay(300); continue }
                         if (frame.width < 16 || frame.height < 16) { frame.recycle(); delay(300); continue }
+                        if (wholeBoard) {
+                            val found = try { BoardFrameScanner(ocr).scan(frame) } finally { frame.recycle() }
+                            if (version == epoch && running && page == "Scan" && wholeBoard) {
+                                clearCandidates()
+                                boardCandidates=found
+                                candidateView?.text="${found.size} magnet candidates · review before adding"
+                                status?.text="Whole-board scan · updating automatically"
+                            } else found.forEach { it.crop.recycle() }
+                            delay(2500)
+                            continue
+                        }
                         val result = try { readNumber(ocr, frame) } finally { frame.recycle() }
                         if (version == epoch && running && page == "Scan") {
                             val number = result.text.trim().replace(Regex("\\s+"), "")
@@ -156,7 +173,7 @@ class LiveBoardActivity : ComponentActivity() {
     }
 
     private fun startCamera() {
-        if (page != "Scan") return
+        if (page != "Scan" || photoBusy) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             permission.launch(Manifest.permission.CAMERA); return
         }
@@ -204,7 +221,8 @@ class LiveBoardActivity : ComponentActivity() {
         }
 
     private fun scanner() {
-        body.addView(label("Select customer and queue · aim at the project number only", 15f))
+        body.addView(label("Single magnet: select customer and queue. Whole board: review each candidate.", 15f))
+        body.addView(CheckBox(this).apply { text="Whole board (continuous detection)"; isChecked=wholeBoard; setOnCheckedChangeListener { _, checked -> wholeBoard=checked; epoch++; consensus.reset(); candidate=null; clearCandidates(); candidateView?.text="OCR: waiting"; status?.text=if(checked) "Aim at entire board" else "Aim at five digits" } })
         body.addView(row().apply {
             addView(spinner(customers, customer) { if (customer != it) { customer = it; epoch++; consensus.reset(); candidate = null } }, LinearLayout.LayoutParams(0,-2,2f))
             addView(spinner(listOf("Left","Right"), queue) { if (queue != it) { queue = it; epoch++; consensus.reset(); candidate = null } }, LinearLayout.LayoutParams(0,-2,1f))
@@ -219,7 +237,7 @@ class LiveBoardActivity : ComponentActivity() {
         frame.addView(object: View(this) {
             private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.GREEN; style = Paint.Style.STROKE; strokeWidth = dp(3).toFloat() }
             override fun onDraw(canvas: Canvas) {
-                canvas.drawRect(width * .12f, height * .36f, width * .88f, height * .64f, paint)
+                if (!wholeBoard) canvas.drawRect(width * .12f, height * .36f, width * .88f, height * .64f, paint)
             }
         }, FrameLayout.LayoutParams(-1,-1))
         body.addView(frame, LinearLayout.LayoutParams(-1,0,1f))
@@ -237,11 +255,94 @@ class LiveBoardActivity : ComponentActivity() {
                 .setPositiveButton("Add") { _, _ -> addJob(input.text.toString().trim(), selected, selectedQueue) }
                 .setNegativeButton("Cancel", null).show()
         })
+        body.addView(row().apply {
+            addView(button("Test board photo") { if(!photoBusy) { stopCamera(); photoPicker.launch("image/*") } },LinearLayout.LayoutParams(0,-2,1f))
+            addView(button("Review detected cards") { if(!photoBusy) reviewCandidates() },LinearLayout.LayoutParams(0,-2,1f))
+        })
         body.addView(button("Original photo workflow") { stopCamera(); startActivity(Intent(this, MainActivity::class.java)) })
     }
 
+    private fun clearCandidates() {
+        boardCandidates.forEach { it.crop.recycle() }
+        boardCandidates=emptyList()
+    }
+    private fun scanPhoto(uri: android.net.Uri) {
+        if(photoBusy) return
+        stopCamera(); photoBusy=true; clearCandidates()
+        status?.text="Analyzing selected photo locally..."
+        lifecycleScope.launch {
+            val ocr=TesseractOCRProvider(applicationContext)
+            try {
+                ocr.initialize()
+                val bitmap=withContext(Dispatchers.IO) {
+                    val tmp=java.io.File.createTempFile("board-test-", ".img",cacheDir)
+                    try {
+                        contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { input.copyTo(it) } } ?: error("Cannot open photo")
+                        com.productionboard.scanner.processing.ImageLoader.loadUpright(tmp)
+                    } finally {tmp.delete()}
+                }
+                val found=try {BoardFrameScanner(ocr).scan(bitmap)} finally {bitmap.recycle()}
+                clearCandidates();boardCandidates=found
+                if(page=="Scan") {
+                    candidateView?.text="${found.size} magnet candidates"
+                    status?.text="Photo test finished · review cards"
+                    reviewCandidates()
+                }
+            } catch(e:CancellationException) {throw e}
+            catch(e:Exception) {status?.text="Photo scan failed: ${e.message}"}
+            finally {ocr.close();photoBusy=false}
+        }
+    }
+    private fun reviewCandidates() {
+        stopCamera()
+        if(boardCandidates.isEmpty()) {status?.text="No detected cards to review";return}
+        val fields=column()
+        data class Entry(val number:EditText,val customer:Spinner,val queue:Spinner,val include:CheckBox)
+        val entries=mutableListOf<Entry>()
+        val ordered=boardCandidates.sortedWith(compareBy<BoardCandidate>{ if(it.box.x+it.box.w/2<.5) 0 else 1 }.thenBy{it.box.y})
+        ordered.forEachIndexed { i, item ->
+            fields.addView(label("Card ${i+1} · match ${(item.box.score*100).toInt()}%",17f))
+            fields.addView(ImageView(this).apply {
+                // Independent copy so future scans cannot recycle a displayed bitmap.
+                setImageBitmap(item.crop.copy(Bitmap.Config.ARGB_8888,false));scaleType=ImageView.ScaleType.FIT_CENTER
+            },LinearLayout.LayoutParams(-1,dp(95)))
+            val number=EditText(this).apply {
+                hint="Confirm five-digit job number";inputType=android.text.InputType.TYPE_CLASS_NUMBER
+                setText(item.number.text.trim().replace(Regex("\\s+"),"").takeIf(::validJobNumber) ?: "")
+            }
+            fields.addView(label("Raw OCR: ${item.number.text} (${item.number.confidence.toInt()}%) · customer: ${item.customer.text}",13f))
+            fields.addView(number)
+            val normalized=item.customer.text.uppercase(java.util.Locale.US).replace(Regex("[^A-Z]"),"")
+            val guess=customers.firstOrNull { it.uppercase(java.util.Locale.US).replace(Regex("[^A-Z]"),"")==normalized && normalized.isNotEmpty() }
+                ?: if(normalized=="MORTENSON") "Mortensen" else "Other / unknown"
+            val c=spinner(customers,guess){}
+            val q=spinner(listOf("Left","Right"),if(item.box.x+item.box.w/2<.5) "Left" else "Right"){}
+            fields.addView(c); fields.addView(q)
+            val include=CheckBox(this).apply {text="Verified — include this card";isChecked=false}
+            fields.addView(include)
+            entries.add(Entry(number,c,q,include))
+        }
+        val dialog=android.app.AlertDialog.Builder(this).setTitle("Review ${entries.size} detected cards")
+            .setView(ScrollView(this).apply{addView(fields)})
+            .setPositiveButton("Add verified cards",null).setNegativeButton("Cancel",null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val selected=entries.filter{it.include.isChecked}
+                val invalid=selected.firstOrNull{!validJobNumber(it.number.text.toString().trim()) || it.customer.selectedItem=="Other / unknown"}
+                if(invalid!=null){invalid.number.error="Confirm ID and select a known customer";return@setOnClickListener}
+                selected.forEach{addJob(it.number.text.toString().trim(),it.customer.selectedItem.toString(),it.queue.selectedItem.toString())}
+                dialog.dismiss();show("Board")
+            }
+        }
+        dialog.show()
+    }
+    override fun onDestroy() {
+        clearCandidates()
+        super.onDestroy()
+    }
+
     private fun addJob(number: String, selected: String, selectedQueue: String) {
-        if (!validJobNumber(number)) { status?.text = "Enter exactly five digits"; return }
+        if (!validJobNumber(number) || selected=="Other / unknown") { status?.text = "Enter five digits and choose a known customer"; return }
         if (jobs.any { it.number == number }) { status?.text = "$number already on board · no duplicate"; return }
         jobs.add(LiveJob(number, selected, selectedQueue))
         save()
