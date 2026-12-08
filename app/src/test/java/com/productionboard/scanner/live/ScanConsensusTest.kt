@@ -37,6 +37,14 @@ class ScanConsensusTest {
         assertNull(c.observe("25233", 90f, "AEP"))
         assertEquals("25233", c.observe("25233", 90f, "AEP"))
     }
+    @Test fun consecutiveMagnetsDoNotRequireNewSession() {
+        val c=ScanConsensus()
+        val accepted=mutableListOf<String>()
+        for(number in listOf("12345","23456","34567")) {
+            repeat(3) { c.observe(number,90f,"AEP")?.let { accepted.add(it); c.reset() } }
+        }
+        assertEquals(listOf("12345","23456","34567"),accepted)
+    }
     @Test fun exactFiveDigitsOnly() {
         assertTrue(validJobNumber("01234"))
         listOf("", "1234", "123456", "12A45", "1234 ").forEach { assertFalse(validJobNumber(it)) }
