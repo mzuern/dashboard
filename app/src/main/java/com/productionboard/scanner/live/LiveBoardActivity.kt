@@ -11,6 +11,8 @@ import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
+import android.text.TextUtils
+import android.view.ContextThemeWrapper
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -54,6 +56,8 @@ class LiveBoardActivity : ComponentActivity() {
     private lateinit var root: LinearLayout
     private lateinit var body: LinearLayout
     private var previewView: PreviewView? = null
+    private var guideView: View? = null
+    private val lightContext by lazy { ContextThemeWrapper(this, android.R.style.Theme_Material_Light_NoActionBar) }
     private var provider: ProcessCameraProvider? = null
     private var status: TextView? = null
     private var countView: TextView? = null
@@ -107,14 +111,16 @@ class LiveBoardActivity : ComponentActivity() {
                         val view = previewView
                         val version = epoch
                         val selected = customer
-                        if (view == null || view.previewStreamState.value != PreviewView.StreamState.STREAMING) {
+                        if (view == null || view.width < 16 || view.height < 16 || view.previewStreamState.value != PreviewView.StreamState.STREAMING) {
                             delay(300); continue
                         }
-                        val frame = view.bitmap
+                        val frame = try { view.bitmap } catch (e: IllegalArgumentException) {
+                            consensus.reset(); delay(300); continue
+                        }
                         if (frame == null) { delay(300); continue }
                         if (frame.width < 16 || frame.height < 16) { frame.recycle(); delay(300); continue }
                         if (wholeBoard) {
-                            val found = try { BoardFrameScanner(ocr).scan(frame) } finally { frame.recycle() }
+                            val found = try { BoardFrameScanner(ocr).scan(frame) } catch (e: CancellationException) { throw e } catch (e: IllegalArgumentException) { status?.text="Frame not ready; retrying…"; delay(300); continue } finally { frame.recycle() }
                             if (version == epoch && running && page == "Scan" && wholeBoard) {
                                 clearCandidates()
                                 boardCandidates=found
@@ -124,11 +130,13 @@ class LiveBoardActivity : ComponentActivity() {
                             delay(2500)
                             continue
                         }
-                        val result = try { readNumber(ocr, frame) } finally { frame.recycle() }
+                        val result = try { readNumber(ocr, frame) } catch (e: CancellationException) { throw e } catch (e: IllegalArgumentException) {
+                            consensus.reset(); status?.text = "Frame not ready; retrying…"; delay(300); continue
+                        } finally { frame.recycle() }
                         if (version == epoch && running && page == "Scan") {
-                            val number = result.text.trim().replace(Regex("\\s+"), "")
+                            val number = result.text.trim().replace(Regex("[ \\t]+"), "")
                             candidate = number.takeIf(::validJobNumber)
-                            candidateView?.text = "OCR: ${result.text.ifBlank { "(no text)" }} · ${result.confidence.toInt()}% confidence"
+                            candidateView?.text = if (candidate != null) "OCR: $candidate · ${result.confidence.toInt()}% confidence" else "OCR: no valid five-digit number · ${result.confidence.toInt()}%"
                             val accepted = consensus.observe(result.text, result.confidence, selected)
                             if (accepted != null) {
                                 addJob(accepted, selected, queue)
@@ -147,6 +155,7 @@ class LiveBoardActivity : ComponentActivity() {
     }
 
     private suspend fun readNumber(ocr: TesseractOCRProvider, frame: Bitmap): OCRResult = withContext(Dispatchers.Default) {
+        require(frame.width >= 16 && frame.height >= 16)
         val x = (frame.width * .12).toInt()
         val y = (frame.height * .36).toInt()
         val w = (frame.width * .76).toInt().coerceAtLeast(1)
@@ -206,13 +215,13 @@ class LiveBoardActivity : ComponentActivity() {
         stopCamera()
         page = tab
         body.removeAllViews()
-        previewView = null; status = null; candidateView = null; countView = null
+        previewView = null; guideView = null; status = null; candidateView = null; countView = null
         when (tab) { "Scan" -> scanner(); "Board" -> board(); else -> analytics() }
     }
 
     private fun spinner(values: List<String>, selected: String, changed: (String) -> Unit): Spinner =
-        Spinner(this).apply {
-            adapter = ArrayAdapter(this@LiveBoardActivity, android.R.layout.simple_spinner_dropdown_item, values)
+        Spinner(lightContext).apply {
+            adapter = ArrayAdapter(lightContext, android.R.layout.simple_spinner_item, values).apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
             setSelection(values.indexOf(selected).coerceAtLeast(0))
             onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -221,9 +230,11 @@ class LiveBoardActivity : ComponentActivity() {
         }
 
     private fun scanner() {
-        body.addView(label("Single magnet: select customer and queue. Whole board: review each candidate.", 15f))
-        body.addView(CheckBox(this).apply { text="Whole board (continuous detection)"; isChecked=wholeBoard; setOnCheckedChangeListener { _, checked -> wholeBoard=checked; epoch++; consensus.reset(); candidate=null; clearCandidates(); candidateView?.text="OCR: waiting"; status?.text=if(checked) "Aim at entire board" else "Aim at five digits" } })
-        body.addView(row().apply {
+        val panel = column()
+        body.addView(ScrollView(this).apply { isFillViewport = true; addView(panel) }, LinearLayout.LayoutParams(-1,0,1f))
+        panel.addView(label("Single magnet: select customer and queue. Whole board: review each candidate.", 15f))
+        panel.addView(CheckBox(lightContext).apply { setTextColor(Color.rgb(22,42,63)); text="Whole board (continuous detection)"; isChecked=wholeBoard; setOnCheckedChangeListener { _, checked -> wholeBoard=checked; guideView?.invalidate(); epoch++; consensus.reset(); candidate=null; clearCandidates(); candidateView?.text="OCR: waiting"; status?.text=if(checked) "Aim at entire board" else "Aim at five digits" } })
+        panel.addView(row().apply {
             addView(spinner(customers, customer) { if (customer != it) { customer = it; epoch++; consensus.reset(); candidate = null } }, LinearLayout.LayoutParams(0,-2,2f))
             addView(spinner(listOf("Left","Right"), queue) { if (queue != it) { queue = it; epoch++; consensus.reset(); candidate = null } }, LinearLayout.LayoutParams(0,-2,1f))
         })
@@ -234,32 +245,35 @@ class LiveBoardActivity : ComponentActivity() {
         previewView = view
         val frame = FrameLayout(this)
         frame.addView(view, FrameLayout.LayoutParams(-1,-1))
-        frame.addView(object: View(this) {
+        val guide = object: View(this) {
             private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.GREEN; style = Paint.Style.STROKE; strokeWidth = dp(3).toFloat() }
             override fun onDraw(canvas: Canvas) {
                 if (!wholeBoard) canvas.drawRect(width * .12f, height * .36f, width * .88f, height * .64f, paint)
             }
-        }, FrameLayout.LayoutParams(-1,-1))
-        body.addView(frame, LinearLayout.LayoutParams(-1,0,1f))
-        status = label("Press Start camera", 15f).also { body.addView(it) }
-        candidateView = label("OCR: waiting", 15f).also { body.addView(it) }
-        countView = label("${jobs.size} jobs on board", 15f).also { body.addView(it) }
-        body.addView(row().apply {
+        }
+        guideView=guide
+        frame.addView(guide, FrameLayout.LayoutParams(-1,-1))
+        frame.setBackgroundColor(Color.rgb(17,32,46))
+        panel.addView(frame, LinearLayout.LayoutParams(-1,dp(260)))
+        status = label("Press Start camera", 15f).apply { maxLines=2; ellipsize=TextUtils.TruncateAt.END }.also { panel.addView(it) }
+        candidateView = label("OCR: waiting", 15f).apply { maxLines=2; ellipsize=TextUtils.TruncateAt.END }.also { panel.addView(it) }
+        countView = label("${jobs.size} jobs on board", 15f).also { panel.addView(it) }
+        panel.addView(row().apply {
             addView(button("Start camera") { startCamera() }, LinearLayout.LayoutParams(0,-2,1f))
             addView(button("Stop") { stopCamera() }, LinearLayout.LayoutParams(0,-2,1f))
         })
-        body.addView(button("Review / add number") {
+        panel.addView(button("Review / add number") {
             val input = EditText(this).apply { setText(candidate ?: ""); inputType = android.text.InputType.TYPE_CLASS_NUMBER }
             val selected = customer; val selectedQueue = queue
             android.app.AlertDialog.Builder(this).setTitle("Confirm job · $selected").setView(input)
                 .setPositiveButton("Add") { _, _ -> addJob(input.text.toString().trim(), selected, selectedQueue) }
                 .setNegativeButton("Cancel", null).show()
         })
-        body.addView(row().apply {
+        panel.addView(row().apply {
             addView(button("Test board photo") { if(!photoBusy) { stopCamera(); photoPicker.launch("image/*") } },LinearLayout.LayoutParams(0,-2,1f))
             addView(button("Review detected cards") { if(!photoBusy) reviewCandidates() },LinearLayout.LayoutParams(0,-2,1f))
         })
-        body.addView(button("Original photo workflow") { stopCamera(); startActivity(Intent(this, MainActivity::class.java)) })
+        panel.addView(button("Original photo workflow") { stopCamera(); startActivity(Intent(this, MainActivity::class.java)) })
     }
 
     private fun clearCandidates() {
@@ -487,5 +501,5 @@ class LiveBoardActivity : ComponentActivity() {
     private fun column()=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
     private fun row()=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
     private fun label(s:String,size:Float)=TextView(this).apply{text=s;textSize=size;setTextColor(Color.rgb(22,42,63));setPadding(0,dp(4),0,dp(4))}
-    private fun button(s:String,action:()->Unit)=Button(this).apply{text=s;isAllCaps=false;setOnClickListener{action()}}
+    private fun button(s:String,action:()->Unit)=Button(lightContext).apply{text=s;isAllCaps=false;setOnClickListener{action()}}
 }
