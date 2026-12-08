@@ -124,7 +124,7 @@ class LiveBoardActivity : ComponentActivity() {
                 catch (e: Exception) {
                     stopCamera()
                     status?.text = "OCR stopped: ${e.message ?: e.javaClass.simpleName}. Reopen this screen/app to retry."
-                } finally { ocr.close() }
+                } finally { consensus.reset(); candidate = null; ocr.close() }
             }
         }
     }
