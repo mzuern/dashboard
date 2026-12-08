@@ -75,8 +75,10 @@ dependencies {
 
     implementation("androidx.navigation:navigation-compose:2.8.1")
 
-    // Photos come from the system Camera app (ACTION_IMAGE_CAPTURE) and the
-    // system Photo Picker - no CameraX/Camera2 dependency needed.
+    // Continuous native camera preview; original photo workflow remains available.
+    implementation("androidx.camera:camera-camera2:1.3.4")
+    implementation("androidx.camera:camera-lifecycle:1.3.4")
+    implementation("androidx.camera:camera-view:1.3.4")
 
     // Local computer vision: perspective correction, row detection.
     implementation("org.opencv:opencv:4.11.0")
