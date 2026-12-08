@@ -8,7 +8,7 @@ class ScanConsensus(private val threshold: Float = 65f, private val required: In
     fun reset() { last = null; count = 0 }
 
     fun observe(raw: String, confidence: Float, customer: String): String? {
-        val number = raw.trim().replace(Regex("\\s+"), "")
+        val number = raw.trim().replace(Regex("[ \\t]+"), "")
         if (!number.matches(Regex("[0-9]{5}")) || !confidence.isFinite() ||
             confidence < threshold || customer.isBlank()) {
             reset()
