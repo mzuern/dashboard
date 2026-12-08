@@ -35,6 +35,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import java.time.LocalDate
 
@@ -63,6 +64,7 @@ class LiveBoardActivity : ComponentActivity() {
     private var page = "Scan"
     private var running = false
     private var epoch = 0
+    private var cameraGeneration = 0
     private var storageOk = true
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (it && page == "Scan") startCamera() else status?.text = "Camera permission denied or scanner closed."
@@ -76,7 +78,7 @@ class LiveBoardActivity : ComponentActivity() {
             storageOk = false
             Toast.makeText(this, "Saved board could not be decoded. Changes will not overwrite it.", Toast.LENGTH_LONG).show()
         }
-        root = column().apply { setPadding(dp(12), dp(12), dp(12), dp(12)) }
+        root = column().apply { setBackgroundColor(Color.WHITE); setPadding(dp(12), dp(12), dp(12), dp(12)) }
         root.addView(label("Production Board", 24f))
         root.addView(row().apply {
             for (tab in listOf("Scan", "Board", "Analytics")) addView(button(tab) { show(tab) }, LinearLayout.LayoutParams(0, -2, 1f))
@@ -104,6 +106,7 @@ class LiveBoardActivity : ComponentActivity() {
                         }
                         val frame = view.bitmap
                         if (frame == null) { delay(300); continue }
+                        if (frame.width < 16 || frame.height < 16) { frame.recycle(); delay(300); continue }
                         val result = try { readNumber(ocr, frame) } finally { frame.recycle() }
                         if (version == epoch && running && page == "Scan") {
                             val number = result.text.trim().replace(Regex("\\s+"), "")
@@ -157,12 +160,12 @@ class LiveBoardActivity : ComponentActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             permission.launch(Manifest.permission.CAMERA); return
         }
-        running = true; epoch++; consensus.reset(); candidate = null
+        running = true; epoch++; cameraGeneration++; consensus.reset(); candidate = null
         status?.text = "Starting camera and offline OCR..."
-        val version = epoch
+        val version = cameraGeneration
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
-            if (!running || page != "Scan" || version != epoch || isDestroyed) return@addListener
+            if (!running || page != "Scan" || version != cameraGeneration || isDestroyed) return@addListener
             try {
                 provider = future.get()
                 val view = previewView ?: return@addListener
@@ -177,7 +180,7 @@ class LiveBoardActivity : ComponentActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
     private fun stopCamera() {
-        running = false; epoch++; consensus.reset(); candidate = null
+        running = false; epoch++; cameraGeneration++; consensus.reset(); candidate = null
         provider?.unbindAll()
         status?.text = "Camera stopped"
     }
@@ -269,6 +272,7 @@ class LiveBoardActivity : ComponentActivity() {
                 val card = column().apply {
                     setPadding(dp(8),dp(8),dp(8),dp(8))
                     setBackgroundColor(0xffe3edf7.toInt())
+                    // Cards use the same light surface independent of system night mode.
                     addView(label("#${index+1}   ${job.number}   ${job.customer}", 19f))
                     addView(label("${job.stage} · Team ${job.team.ifBlank { "—" }} · Ship ${job.ship.ifBlank { "—" }} · Days ${job.days.ifBlank { "—" }}", 14f))
                     if(job.notes.isNotBlank()) addView(label(job.notes, 14f))
@@ -334,7 +338,7 @@ class LiveBoardActivity : ComponentActivity() {
                 val d = days.text.toString().trim()
                 if(d.isNotEmpty() && (d.toIntOrNull() ?: -1)<0) { days.error="Enter nonnegative days or leave blank";return@setOnClickListener }
                 val updated=LiveJob(n,c,q,s,team.text.toString().trim(),date,d,notes.text.toString())
-                val i=jobs.indexOf(job)
+                val i=job?.let { jobs.indexOf(it) } ?: -1
                 if(i>=0) jobs[i]=updated else jobs.add(updated)
                 save();dialog.dismiss();show("Board")
             }
@@ -381,6 +385,6 @@ class LiveBoardActivity : ComponentActivity() {
     private fun dp(n:Int)=(n*resources.displayMetrics.density).toInt()
     private fun column()=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
     private fun row()=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
-    private fun label(s:String,size:Float)=TextView(this).apply{text=s;textSize=size;setPadding(0,dp(4),0,dp(4))}
+    private fun label(s:String,size:Float)=TextView(this).apply{text=s;textSize=size;setTextColor(Color.rgb(22,42,63));setPadding(0,dp(4),0,dp(4))}
     private fun button(s:String,action:()->Unit)=Button(this).apply{text=s;isAllCaps=false;setOnClickListener{action()}}
 }
