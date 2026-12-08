@@ -62,6 +62,9 @@ class LiveBoardActivity : ComponentActivity() {
     private var status: TextView? = null
     private var countView: TextView? = null
     private var candidateView: TextView? = null
+    private var recentView: TextView? = null
+    private val recent = ArrayDeque<String>()
+    private var captureFile: java.io.File? = null
     private var candidate: String? = null
     private var customer = customers.first()
     private var queue = "Left"
@@ -76,12 +79,19 @@ class LiveBoardActivity : ComponentActivity() {
     private val photoPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if(uri != null) scanPhoto(uri)
     }
+    private val takePhoto = registerForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val file = captureFile
+        captureFile = null
+        if (ok && file != null && file.exists()) scanPhotoFile(file)
+        else { file?.delete(); status?.text = "Photo canceled. Start camera to resume scanning." }
+    }
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (it && page == "Scan") startCamera() else status?.text = "Camera permission denied or scanner closed."
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        captureFile = savedInstanceState?.getString("pendingPhoto")?.let { java.io.File(it) }
         try {
             jobs.addAll(Json.decodeFromString<List<LiveJob>>(prefs.getString("jobs", "[]") ?: "[]"))
         } catch (e: Exception) {
@@ -124,6 +134,7 @@ class LiveBoardActivity : ComponentActivity() {
                             if (version == epoch && running && page == "Scan" && wholeBoard) {
                                 clearCandidates()
                                 boardCandidates=found
+                                guideView?.invalidate()
                                 candidateView?.text="${found.size} magnet candidates · review before adding"
                                 status?.text="Whole-board scan · updating automatically"
                             } else found.forEach { it.crop.recycle() }
@@ -137,13 +148,20 @@ class LiveBoardActivity : ComponentActivity() {
                             val number = result.text.trim().replace(Regex("[ \\t]+"), "")
                             candidate = number.takeIf(::validJobNumber)
                             candidateView?.text = if (candidate != null) "OCR: $candidate · ${result.confidence.toInt()}% confidence" else "OCR: no valid five-digit number · ${result.confidence.toInt()}%"
-                            val accepted = consensus.observe(result.text, result.confidence, selected)
-                            if (accepted != null) {
-                                addJob(accepted, selected, queue)
+                            if (candidate != null && jobs.any { it.number == candidate }) {
                                 consensus.reset()
-                            } else status?.text = "Scanning · hold five digits inside the guide"
+                                status?.text = "$candidate already on board · show next magnet"
+                            } else {
+                                val accepted = consensus.observe(result.text, result.confidence, selected)
+                                if (accepted != null) {
+                                    if(addJob(accepted, selected, queue)) {
+                                        guideView?.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                                    }
+                                    consensus.reset()
+                                } else status?.text = "Scanning · hold five digits inside the guide"
+                            }
                         }
-                        delay(500)
+                        delay(200)
                     }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
@@ -215,7 +233,7 @@ class LiveBoardActivity : ComponentActivity() {
         stopCamera()
         page = tab
         body.removeAllViews()
-        previewView = null; guideView = null; status = null; candidateView = null; countView = null
+        previewView = null; guideView = null; status = null; candidateView = null; countView = null; recentView = null
         when (tab) { "Scan" -> scanner(); "Board" -> board(); else -> analytics() }
     }
 
@@ -232,7 +250,8 @@ class LiveBoardActivity : ComponentActivity() {
     private fun scanner() {
         val panel = column()
         body.addView(ScrollView(this).apply { isFillViewport = true; addView(panel) }, LinearLayout.LayoutParams(-1,0,1f))
-        panel.addView(label("Single magnet: select customer and queue. Whole board: review each candidate.", 15f))
+        panel.addView(label("Live scan · show magnets one after another", 18f))
+        panel.addView(label("Select customer, then aim at the five digits. Or import a board photo.", 14f))
         panel.addView(CheckBox(lightContext).apply { setTextColor(Color.rgb(22,42,63)); text="Whole board (continuous detection)"; isChecked=wholeBoard; setOnCheckedChangeListener { _, checked -> wholeBoard=checked; guideView?.invalidate(); epoch++; consensus.reset(); candidate=null; clearCandidates(); candidateView?.text="OCR: waiting"; status?.text=if(checked) "Aim at entire board" else "Aim at five digits" } })
         panel.addView(row().apply {
             addView(spinner(customers, customer) { if (customer != it) { customer = it; epoch++; consensus.reset(); candidate = null } }, LinearLayout.LayoutParams(0,-2,2f))
@@ -249,6 +268,10 @@ class LiveBoardActivity : ComponentActivity() {
             private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.GREEN; style = Paint.Style.STROKE; strokeWidth = dp(3).toFloat() }
             override fun onDraw(canvas: Canvas) {
                 if (!wholeBoard) canvas.drawRect(width * .12f, height * .36f, width * .88f, height * .64f, paint)
+                else for (item in boardCandidates) {
+                    val b=item.box
+                    canvas.drawRect((b.x*width).toFloat(),(b.y*height).toFloat(),((b.x+b.w)*width).toFloat(),((b.y+b.h)*height).toFloat(),paint)
+                }
             }
         }
         guideView=guide
@@ -258,6 +281,7 @@ class LiveBoardActivity : ComponentActivity() {
         status = label("Press Start camera", 15f).apply { maxLines=2; ellipsize=TextUtils.TruncateAt.END }.also { panel.addView(it) }
         candidateView = label("OCR: waiting", 15f).apply { maxLines=2; ellipsize=TextUtils.TruncateAt.END }.also { panel.addView(it) }
         countView = label("${jobs.size} jobs on board", 15f).also { panel.addView(it) }
+        recentView = label(recentText(), 15f).apply { setTextColor(Color.rgb(21,110,65)); maxLines=2 }.also { panel.addView(it) }
         panel.addView(row().apply {
             addView(button("Start camera") { startCamera() }, LinearLayout.LayoutParams(0,-2,1f))
             addView(button("Stop") { stopCamera() }, LinearLayout.LayoutParams(0,-2,1f))
@@ -270,36 +294,57 @@ class LiveBoardActivity : ComponentActivity() {
                 .setNegativeButton("Cancel", null).show()
         })
         panel.addView(row().apply {
-            addView(button("Test board photo") { if(!photoBusy) { stopCamera(); photoPicker.launch("image/*") } },LinearLayout.LayoutParams(0,-2,1f))
+            addView(button("Choose board photo") { if(!photoBusy) { stopCamera(); photoPicker.launch("image/*") } },LinearLayout.LayoutParams(0,-2,1f))
             addView(button("Review detected cards") { if(!photoBusy) reviewCandidates() },LinearLayout.LayoutParams(0,-2,1f))
         })
+        panel.addView(button("Take board photo") { captureBoardPhoto() })
         panel.addView(button("Original photo workflow") { stopCamera(); startActivity(Intent(this, MainActivity::class.java)) })
     }
 
     private fun clearCandidates() {
         boardCandidates.forEach { it.crop.recycle() }
         boardCandidates=emptyList()
+        guideView?.invalidate()
+    }
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        captureFile?.let { outState.putString("pendingPhoto",it.absolutePath) }
+    }
+    private fun captureBoardPhoto() {
+        if(photoBusy) return
+        stopCamera()
+        try {
+            val (file,uri)=com.productionboard.scanner.photo.PhotoStorage.createCameraOutputFile(this)
+            captureFile=file
+            takePhoto.launch(uri)
+        } catch(e:Exception) { captureFile?.delete();captureFile=null;status?.text="Cannot open camera: ${e.message}" }
+    }
+    private fun scanPhotoFile(file:java.io.File) {
+        processPhoto { try { com.productionboard.scanner.processing.ImageLoader.loadUpright(file) } finally {file.delete()} }
     }
     private fun scanPhoto(uri: android.net.Uri) {
+        processPhoto {
+            val tmp=java.io.File.createTempFile("board-test-", ".img",cacheDir)
+            try {
+                contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { input.copyTo(it) } } ?: error("Cannot open photo")
+                com.productionboard.scanner.processing.ImageLoader.loadUpright(tmp)
+            } finally {tmp.delete()}
+        }
+    }
+    private fun processPhoto(load: () -> Bitmap) {
         if(photoBusy) return
         stopCamera(); photoBusy=true; clearCandidates()
-        status?.text="Analyzing selected photo locally..."
+        status?.text="Analyzing board photo locally..."
         lifecycleScope.launch {
             val ocr=TesseractOCRProvider(applicationContext)
             try {
                 ocr.initialize()
-                val bitmap=withContext(Dispatchers.IO) {
-                    val tmp=java.io.File.createTempFile("board-test-", ".img",cacheDir)
-                    try {
-                        contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { input.copyTo(it) } } ?: error("Cannot open photo")
-                        com.productionboard.scanner.processing.ImageLoader.loadUpright(tmp)
-                    } finally {tmp.delete()}
-                }
+                val bitmap=withContext(Dispatchers.IO) { load() }
                 val found=try {BoardFrameScanner(ocr).scan(bitmap)} finally {bitmap.recycle()}
                 clearCandidates();boardCandidates=found
                 if(page=="Scan") {
                     candidateView?.text="${found.size} magnet candidates"
-                    status?.text="Photo test finished · review cards"
+                    status?.text="Photo processed · review cards"
                     reviewCandidates()
                 }
             } catch(e:CancellationException) {throw e}
@@ -355,13 +400,19 @@ class LiveBoardActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun addJob(number: String, selected: String, selectedQueue: String) {
-        if (!validJobNumber(number) || selected=="Other / unknown") { status?.text = "Enter five digits and choose a known customer"; return }
-        if (jobs.any { it.number == number }) { status?.text = "$number already on board · no duplicate"; return }
+    private fun recentText() = if(recent.isEmpty()) "Last added: —" else "Last added: " + recent.joinToString(" · ")
+
+    private fun addJob(number: String, selected: String, selectedQueue: String): Boolean {
+        if (!validJobNumber(number) || selected=="Other / unknown") { status?.text = "Enter five digits and choose a known customer"; return false }
+        if (jobs.any { it.number == number }) { status?.text = "$number already on board · no duplicate"; return false }
         jobs.add(LiveJob(number, selected, selectedQueue))
         save()
         status?.text = "Added $number · $selected"
         countView?.text = "${jobs.size} jobs on board"
+        recent.addFirst(number)
+        while(recent.size>3) recent.removeLast()
+        recentView?.text=recentText()
+        return true
     }
 
     private fun save() {
