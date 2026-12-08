@@ -29,6 +29,14 @@ class ScanConsensusTest {
         assertNull(c.observe("12346", 90f, "ITC"))
         assertEquals("12346", c.observe("12346", 90f, "ITC"))
     }
+    @Test fun rejectMultiLineNoise() {
+        val c = ScanConsensus()
+        repeat(5) { assertNull(c.observe("12\n345", 99f, "AEP")) }
+        repeat(5) { assertNull(c.observe("25233\n7 1 3 1 1\n55432", 23f, "AEP")) }
+        assertNull(c.observe("25233", 90f, "AEP"))
+        assertNull(c.observe("25233", 90f, "AEP"))
+        assertEquals("25233", c.observe("25233", 90f, "AEP"))
+    }
     @Test fun exactFiveDigitsOnly() {
         assertTrue(validJobNumber("01234"))
         listOf("", "1234", "123456", "12A45", "1234 ").forEach { assertFalse(validJobNumber(it)) }
